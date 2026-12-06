@@ -8,6 +8,8 @@ import { useAuth } from '@/auth';
 import { AccountCard } from '@/components/account-card';
 import { Card, Loading, ReasonCard, Screen, SectionTitle, Txt } from '@/components/finexa-ui';
 import { IphoneForwardingCard } from '@/components/iphone-forwarding';
+import { PrivacyCard } from '@/components/privacy-card';
+import { ReviewerCard } from '@/components/reviewer-card';
 import { LocationCheckCard } from '@/components/location-check';
 import { C, F } from '@/constants/theme';
 import { BAND_COLOR, DemoUser, Method, Mode, money, useDemo } from '@/demo-data';
@@ -116,7 +118,9 @@ export default function HomeScreen() {
       {account ? (
         <>
           <AccountCard />
+          <PrivacyCard />
           <IphoneForwardingCard />
+          <ReviewerCard />
         </>
       ) : (
         <Pressable accessibilityRole="button" onPress={logout} style={s.signIn}>

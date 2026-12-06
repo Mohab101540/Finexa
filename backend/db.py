@@ -164,6 +164,13 @@ def answer_survey(tid, answer, details, evidence, image_b64=None):
         return review_dict(con.execute("SELECT * FROM transactions WHERE id = ?", (tid,)).fetchone())
 
 
+def answered_payments():
+    with closing(connect()) as con:
+        rows = con.execute("SELECT * FROM transactions WHERE status IN ('user_reported', 'awaiting_evidence', 'flagged') "
+                           "ORDER BY date DESC").fetchall()
+    return [{**review_dict(r), "sender": r["sender"], "date": r["date"], "body": r["body"]} for r in rows]
+
+
 def verify(tid):
     with closing(connect()) as con, con:
         row = con.execute("SELECT * FROM transactions WHERE id = ?", (tid,)).fetchone()

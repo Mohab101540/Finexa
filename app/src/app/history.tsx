@@ -14,7 +14,9 @@ function Row({ item, pending }: { item: HistoryItem; pending?: boolean }) {
             ? `Withdrawal to ${item.method === 'wallet' ? 'mobile wallet' : 'bank account'}`
             : item.type === 'fee'
               ? 'Withdrawal fee'
-              : 'Repaid on payday'}
+              : item.on_time === null
+                ? 'Part repayment'
+                : 'Repaid on payday'}
         </Txt>
         <Txt style={s.rowDate}>{shortDate(item.date)}</Txt>
       </View>
@@ -22,6 +24,7 @@ function Row({ item, pending }: { item: HistoryItem; pending?: boolean }) {
         <Txt style={s.rowAmount}>EGP {money(item.amount, 0)}</Txt>
         {pending && <Chip label="Due on payday" color={C.amber} />}
         {item.on_time && <Chip label="On time" color={C.green} />}
+        {item.on_time === false && <Chip label="Late" color={C.red} />}
       </View>
     </Card>
   );

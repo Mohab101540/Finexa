@@ -62,10 +62,25 @@ CREATE TABLE IF NOT EXISTS ledger (
     method TEXT,
     on_time INTEGER
 );
+CREATE TABLE IF NOT EXISTS consents (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    purpose TEXT NOT NULL,
+    given INTEGER NOT NULL,
+    at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cash (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    date TEXT NOT NULL, amount REAL NOT NULL,
+    category TEXT NOT NULL, note TEXT
+);
 """
-PUBLIC = ("id", "phone", "name", "hr_salary", "employer", "method", "backup_card")
+CONSENTS = {"sms": "Read my money SMS", "location": "Check my location in work hours"}
+CASH_CATEGORIES = ("groceries", "eating_out", "transport", "bills", "shopping", "other")
+PUBLIC = ("id", "phone", "name", "hr_salary", "employer", "method", "backup_card", "debit_mandate")
 LATER_COLUMNS = (("sessions", "expires", "TEXT"), ("users", "backup_card", "TEXT"),
-                 ("workplaces", "night_check", "INTEGER NOT NULL DEFAULT 0"))
+                 ("workplaces", "night_check", "INTEGER NOT NULL DEFAULT 0"),
+                 ("users", "debit_mandate", "TEXT"))
 DEMO_USER_ID = 0
 
 
@@ -147,6 +162,46 @@ def save_backup_card(user_id, card_ref):
         con.execute("UPDATE users SET backup_card = ? WHERE id = ?", (card_ref, user_id))
 
 
+def save_mandate(user_id, ref):
+    with closing(connect()) as con, con:
+        con.execute("UPDATE users SET debit_mandate = ? WHERE id = ?", (ref, user_id))
+
+
+def set_consent(user_id, purpose, given):
+    with closing(connect()) as con, con:
+        con.execute("INSERT INTO consents (user_id, purpose, given, at) VALUES (?, ?, ?, ?)",
+                    (user_id, purpose, int(given), now().isoformat(timespec="seconds")))
+        if not given and purpose == "location":
+            con.execute("DELETE FROM locations WHERE user_id = ?", (user_id,))
+            con.execute("UPDATE workplaces SET night_check = 0 WHERE user_id = ?", (user_id,))
+
+
+def consents(user_id):
+    with closing(connect()) as con:
+        rows = con.execute("SELECT purpose, given, at FROM consents WHERE user_id = ? ORDER BY rowid", (user_id,))
+        latest = {r["purpose"]: r for r in rows}
+    return {p: {"label": label, "given": bool(latest[p]["given"]) if p in latest else False,
+                "at": latest[p]["at"] if p in latest else None} for p, label in CONSENTS.items()}
+
+
+def add_cash(user_id, date, amount, category, note=None):
+    with closing(connect()) as con, con:
+        cur = con.execute("INSERT INTO cash (user_id, date, amount, category, note) VALUES (?, ?, ?, ?, ?)",
+                          (user_id, date, amount, category, note))
+        return cur.lastrowid
+
+
+def cash(user_id):
+    with closing(connect()) as con:
+        return [dict(r) for r in con.execute("SELECT id, date, amount, category, note FROM cash WHERE user_id = ? "
+                                             "ORDER BY date DESC, id DESC", (user_id,))]
+
+
+def delete_cash(user_id, entry_id):
+    with closing(connect()) as con, con:
+        return con.execute("DELETE FROM cash WHERE id = ? AND user_id = ?", (entry_id, user_id)).rowcount
+
+
 def save_workplace(user_id, lat=None, lon=None, radius_m=WORKPLACE_RADIUS_M, schedule=DEFAULT_SCHEDULE, remote=False,
                    night_check=False):
     with closing(connect()) as con, con:
@@ -193,10 +248,16 @@ def repay(user_id, date, amount, on_time):
     add_entry(user_id, "repayment", date, amount, on_time=on_time)
 
 
+def owed(items, before=None):
+    out = sum(i["amount"] for i in items if i["type"] in ("withdrawal", "fee") and (before is None or i["date"] < before))
+    return round(out - sum(i["amount"] for i in items if i["type"] == "repayment"), 2)
+
+
 def ledger(user_id):
     with closing(connect()) as con:
         rows = con.execute("SELECT * FROM ledger WHERE user_id = ? ORDER BY date, id", (user_id,)).fetchall()
-    extra = {"withdrawal": lambda r: {"method": r["method"]}, "repayment": lambda r: {"on_time": bool(r["on_time"])},
+    extra = {"withdrawal": lambda r: {"method": r["method"]},
+             "repayment": lambda r: {"on_time": None if r["on_time"] is None else bool(r["on_time"])},
              "fee": lambda r: {}}
     return [{"type": r["type"], "date": r["date"], "amount": r["amount"], **extra[r["type"]](r)} for r in rows]
 
@@ -207,7 +268,7 @@ PERSONAL_CAP_START, PERSONAL_CAP_STEP = 1000, 250
 def personal_cap(items):
     cap = PERSONAL_CAP_START
     for item in items:
-        if item["type"] == "repayment":
+        if item["type"] == "repayment" and item["on_time"] is not None:
             cap = cap + PERSONAL_CAP_STEP if item["on_time"] else max(PERSONAL_CAP_START, cap - 2 * PERSONAL_CAP_STEP)
     return cap
 
@@ -220,7 +281,7 @@ def standing(items):
     tier, streak = "Starter", 0
     lower = {v: k for k, v in NEXT_TIER.items()}
     for item in items:
-        if item["type"] != "repayment":
+        if item["type"] != "repayment" or item["on_time"] is None:
             continue
         if item["on_time"]:
             streak += 1

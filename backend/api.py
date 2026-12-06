@@ -1,4 +1,6 @@
 import json
+import os
+import secrets
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -7,11 +9,14 @@ from typing import Annotated, Literal
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field, StringConstraints
 
 import db
 import demo_users
 import identity
+import partner
+import payments
 import risk_engine
 import salary_ai
 import sms_forward
@@ -293,33 +298,42 @@ def user_messages(user, messages):
     return [to_sms(m) for m in messages] if messages else sms_forward.messages(user["id"])
 
 
+def needs_consent(user_id, purpose):
+    if not users.consents(user_id)[purpose]["given"]:
+        raise HTTPException(403, f"allow \"{users.CONSENTS[purpose]}\" in Your consents first")
+
+
 def user_limit(user, req):
+    needs_consent(user["id"], "sms")
+    sms, salary = user_messages(user, req.messages), user["hr_salary"] or float("inf")
+    first, _ = risk_engine.decide(sms, salary, "Starter", user["method"], req.mode, user["employer"])
+    payday = first.get("last_payday")
+    repayment = payments.collect(user, payday, TODAY) if payday else None
     items = users.ledger(user["id"])
     tier = users.standing(items)[0]
-    args = (user_messages(user, req.messages),user["hr_salary"] or float("inf"), tier, user["method"], req.mode,
-            user["employer"])
-    personal = users.personal_cap(items)
-    result, ai = risk_engine.decide(*args, personal_cap=personal)
-    payday = result.get("last_payday")
+    cycle = {}
     if payday:
-        owed = [i for i in items if i["type"] in ("withdrawal", "fee")]
-        this_cycle = [i for i in owed if i["date"] >= str(payday)]
-        unpaid = sum(i["amount"] for i in owed if i["date"] < str(payday)) \
-            > sum(i["amount"] for i in items if i["type"] == "repayment")
-        result, ai = risk_engine.decide(
-            *args, personal_cap=personal, last_cycle_unpaid=unpaid,
-            withdrawn=sum(i["amount"] for i in this_cycle if i["type"] == "withdrawal"),
-            fee=sum(i["amount"] for i in this_cycle if i["type"] == "fee"),
-            withdrawals_this_cycle=sum(i["type"] == "withdrawal" for i in this_cycle))
-    return result, ai, tier
+        this_cycle = [i for i in items if i["type"] in ("withdrawal", "fee") and i["date"] >= str(payday)]
+        cycle = {"last_cycle_unpaid": users.owed(items, before=str(payday)) > 0,
+                 "withdrawn": sum(i["amount"] for i in this_cycle if i["type"] == "withdrawal"),
+                 "fee": sum(i["amount"] for i in this_cycle if i["type"] == "fee"),
+                 "withdrawals_this_cycle": sum(i["type"] == "withdrawal" for i in this_cycle)}
+    result, ai = risk_engine.decide(sms, salary, tier, user["method"], req.mode, user["employer"],
+                                    personal_cap=users.personal_cap(items), **cycle)
+    return result, ai, tier, repayment
 
 
 @app.post("/limit")
 def limit(req: LimitRequest, user: Annotated[dict, Depends(current_user)]):
-    result, ai, tier = user_limit(user, req)
+    result, ai, tier, repayment = user_limit(user, req)
+    recent = [i for i in users.ledger(user["id"]) if i["type"] == "withdrawal"
+              and i["date"] > str(TODAY - timedelta(days=30))]
     return {"available": result["available"], "max_withdrawal": max_withdrawal(result["available"]),
             "fee_bands": FEE_BANDS, "tier": tier, "mode": req.mode, "reasons": explain(result),
-            "calc": result, "ai": salary_ai.api_block(ai, result), "attendance": attendance_for(user["id"])}
+            "calc": result, "ai": salary_ai.api_block(ai, result), "attendance": attendance_for(user["id"]),
+            "repayment": repayment, "payout_account": payments.payout_account(user["id"]),
+            "health": health(user_messages(user, req.messages), result, len(recent), employer=user["employer"],
+                             cash=users.cash(user["id"]))}
 
 
 def account_id(authorization):
@@ -384,7 +398,9 @@ class Readings(BaseModel):
 @app.post("/locations")
 def add_locations(req: Readings, authorization: Annotated[str | None, Header()] = None):
     user_id, now = account_id(authorization), cairo_now()
-    schedule = (users.workplace(user_id) or {}).get("schedule", DEFAULT_SCHEDULE)
+    if authorization:
+        needs_consent(user_id, "location")
+    schedule =(users.workplace(user_id) or {}).get("schedule", DEFAULT_SCHEDULE)
     since = now - timedelta(days=risk_engine.ATTENDANCE_DAYS)
     points = [{"lat": r.lat, "lon": r.lon, "time": t.isoformat(timespec="seconds")}
               for r in req.readings for t in [cairo_time(r.time) if r.time else now]
@@ -401,6 +417,8 @@ def attendance(authorization: Annotated[str | None, Header()] = None):
 @app.post("/night-check")
 def night_reading(req: Location, authorization: Annotated[str | None, Header()] = None):
     user_id = account_id(authorization)
+    if authorization:
+        needs_consent(user_id, "location")
     when = cairo_time(req.time) if req.time else cairo_now()
     return {"saved": workplace_checks.save_night_reading(user_id, req.lat, req.lon, when, users.workplace(user_id))}
 
@@ -424,6 +442,7 @@ class ForwardedSms(BaseModel):
 
 @app.post("/sms/forward-key")
 def forward_key(user: Annotated[dict, Depends(current_user)]):
+    needs_consent(user["id"], "sms")
     return {"key": sms_forward.new_key(user["id"]), "path": "/sms/forward", "header": "X-Finexa-Key"}
 
 
@@ -432,6 +451,7 @@ def forward_sms(req: ForwardedSms, x_finexa_key: Annotated[str | None, Header()]
     user_id = sms_forward.user_for_key(x_finexa_key)
     if not user_id:
         raise HTTPException(401, "unknown forwarding key: make a new one in the Finexa app")
+    needs_consent(user_id, "sms")
     parsed = sms_forward.save(user_id, req.sender, req.body, cairo_now())
     if not parsed:
         return {"kept": False, "reason": "not a money SMS (no amount or no in/out), so it was not saved"}
@@ -499,9 +519,13 @@ class WithdrawRequest(LimitRequest):
     confirm_overuse: bool = False
 
 
-@app.post("/withdraw")
-def withdraw(req: WithdrawRequest, user: Annotated[dict, Depends(current_user)]):
-    result, _, _ = user_limit(user, req)
+class SignedWithdrawRequest(WithdrawRequest):
+    contract_id: str = Field(max_length=32)
+    code: str = Field(pattern=r"^[0-9]{6}$")
+
+
+def check_withdrawal(user, req):
+    result, _, _, _ = user_limit(user, req)
     if result.get("blocked"):
         raise HTTPException(409, f"withdrawals are paused: {result['blocked']}")
     if REQUIRE_VERIFIED_IDENTITY and identity.refresh(user["id"])["status"] != "verified":
@@ -514,10 +538,181 @@ def withdraw(req: WithdrawRequest, user: Annotated[dict, Depends(current_user)])
                                  f"(plus its fee)")
     if result["overuse_warning"] and not req.confirm_overuse:
         raise HTTPException(409, "this would be your 5th withdrawal this cycle: send confirm_overuse=true to continue")
-    users.withdraw(user["id"], str(TODAY), amount, user["method"])
-    users.charge_fee(user["id"], str(TODAY), fee)
-    return {"withdrawn": amount, "fee": fee, "total_owed": amount + fee,
+    if not payments.payout_account(user["id"]):
+        raise HTTPException(409, "add the bank account or wallet in your own name that the money should go to")
+    try:
+        payments.check_pacing(user["id"], users.ledger(user["id"]), TODAY)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return result, amount, fee
+
+
+@app.post("/withdraw/quote")
+def withdraw_quote(req: WithdrawRequest, user: Annotated[dict, Depends(current_user)]):
+    _, amount, fee = check_withdrawal(user, req)
+    return payments.new_contract(user["id"], amount, fee)
+
+
+@app.post("/withdraw")
+def withdraw(req: SignedWithdrawRequest, user: Annotated[dict, Depends(current_user)]):
+    try:
+        signed = payments.sign(user["id"], req.contract_id, req.code)
+    except PermissionError as e:
+        raise HTTPException(401, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    req = req.model_copy(update={"amount": signed["amount"]})
+    with payments.MONEY_LOCK:
+        result, amount, fee = check_withdrawal(user, req)
+        try:
+            payments.check_budget(user["id"], amount + fee, TODAY)
+        except payments.Waitlisted as e:
+            raise HTTPException(409, str(e))
+        paid = payments.pay_out(user, amount, fee, TODAY)
+    if not paid["ok"]:
+        raise HTTPException(502, "the payment partner could not send the money, so nothing was recorded and nothing is "
+                                 "owed: try again later")
+    return {"withdrawn": amount, "fee": fee, "total_owed": amount + fee, "sent_to": paid["to"], "ref": paid["ref"],
             "available_after": round(result["available"] - amount - fee, 2)}
+
+
+class PayoutAccount(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+    account: str = Field(min_length=11, max_length=40)
+    holder: str = Field(min_length=3, max_length=100)
+
+
+@app.get("/payout-account")
+def get_payout_account(user: Annotated[dict, Depends(current_user)]):
+    return payments.payout_account(user["id"])
+
+
+@app.post("/payout-account")
+def set_payout_account(req: PayoutAccount, user: Annotated[dict, Depends(current_user)]):
+    try:
+        return payments.set_payout_account(user, req.account, req.holder)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+class Approve(BaseModel):
+    amount: float | None = Field(None, gt=0, le=1_000_000)
+
+
+@app.post("/repay/approve")
+def repay_approve(req: Approve, user: Annotated[dict, Depends(current_user)]):
+    try:
+        return payments.approve(user, req.amount, TODAY)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.post("/repay/mandate")
+def repay_mandate(user: Annotated[dict, Depends(current_user)]):
+    account = payments.payout_account(user["id"])
+    if user["method"] != "bank" or not account or account["kind"] != "bank":
+        raise HTTPException(409, "a debit mandate needs a bank account (IBAN) saved as your payout account")
+    signed = partner.sign_mandate(account["account"])
+    if not signed["ok"]:
+        raise HTTPException(502, "the bank did not confirm the mandate: try again later")
+    users.save_mandate(user["id"], signed["ref"])
+    return {"mandate": signed["ref"]}
+
+
+class Card(BaseModel):
+    last4: str = Field(pattern=r"^[0-9]{4}$")
+
+
+@app.post("/repay/card")
+def repay_card(req: Card, user: Annotated[dict, Depends(current_user)]):
+    ref = partner.save_card(req.last4)
+    users.save_backup_card(user["id"], ref)
+    return {"backup_card": ref}
+
+
+class ConsentChange(BaseModel):
+    purpose: Literal[tuple(users.CONSENTS)]
+    given: bool
+
+
+@app.get("/consents")
+def get_consents(user: Annotated[dict, Depends(current_user)]):
+    return users.consents(user["id"])
+
+
+@app.post("/consents")
+def set_consents(req: ConsentChange, user: Annotated[dict, Depends(current_user)]):
+    users.set_consent(user["id"], req.purpose, req.given)
+    if req.purpose == "sms" and not req.given:
+        sms_forward.delete_all(user["id"])
+    return users.consents(user["id"])
+
+
+class CashEntry(BaseModel):
+    amount: float = Field(gt=0, le=1_000_000)
+    category: Literal[users.CASH_CATEGORIES]
+    date: datetime | None = None
+    note: str | None = Field(None, max_length=100)
+
+
+@app.get("/cash")
+def get_cash(user: Annotated[dict, Depends(current_user)]):
+    return users.cash(user["id"])
+
+
+@app.post("/cash", status_code=201)
+def add_cash(req: CashEntry, user: Annotated[dict, Depends(current_user)]):
+    day = (req.date.date() if req.date else TODAY)
+    if day > TODAY:
+        raise HTTPException(422, "a cash entry can't be in the future")
+    users.add_cash(user["id"], str(day), round(req.amount, 2), req.category, req.note)
+    return users.cash(user["id"])
+
+
+@app.delete("/cash/{entry_id}")
+def delete_cash(entry_id: int, user: Annotated[dict, Depends(current_user)]):
+    if not users.delete_cash(user["id"], entry_id):
+        raise HTTPException(404, "no such cash entry")
+    return users.cash(user["id"])
+
+
+REVIEWER_KEY = os.environ.get("FINEXA_REVIEWER_KEY", "finexa-demo-reviewer")
+
+
+def reviewer(x_reviewer_key: Annotated[str | None, Header()] = None):
+    if not (x_reviewer_key and secrets.compare_digest(x_reviewer_key, REVIEWER_KEY)):
+        raise HTTPException(401, "reviewers only")
+
+
+@app.get("/review/queue", dependencies=[Depends(reviewer)])
+def review_queue():
+    return {"identity": identity.waiting_for_review(), "payments": db.answered_payments()}
+
+
+class IdentityDecision(BaseModel):
+    user_id: int
+    approve: bool
+    note: str | None = Field(None, max_length=300)
+
+
+@app.post("/review/identity", dependencies=[Depends(reviewer)])
+def review_identity(req: IdentityDecision):
+    if not req.approve and not req.note:
+        raise HTTPException(422, "say why, so the user knows what to send again")
+    try:
+        return identity.verify(req.user_id, req.approve, req.note)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/review/payment", dependencies=[Depends(reviewer)])
+def review_payment(req: VerifyRequest):
+    return review_call(db.verify, req.tx_id)
+
+
+@app.get("/review/bureau", dependencies=[Depends(reviewer)], response_class=PlainTextResponse)
+def bureau_file():
+    return payments.bureau_csv()
 
 
 @app.get("/history")

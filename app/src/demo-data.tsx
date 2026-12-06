@@ -115,7 +115,7 @@ export type HistoryItem = {
   date: string;
   amount: number;
   method?: string;
-  on_time?: boolean;
+  on_time?: boolean | null; // null = a part repayment (wallet users can pay in parts)
 };
 export type History = {
   today: string;

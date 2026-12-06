@@ -1,6 +1,6 @@
 import json
 import re
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from statistics import mean, pstdev
 
@@ -47,9 +47,10 @@ def line(x, full_at, zero_at, max_points):
     return max_points * min(max(t, 0), 1)
 
 
-def spending_items(sms_list, today, employer=None, not_salary=()):
+def spending_items(sms_list, today, employer=None, not_salary=(), cash=()):
     known = [(sms, p) for sms in sms_list if (p := parse_sms(sms))["date"].date() <= today]
-    end = max((p["date"].date() for _, p in known), default=today)
+    typed = [(d, c["amount"], c["category"]) for c in cash if (d := date.fromisoformat(c["date"])) <= today]
+    end = max([p["date"].date() for _, p in known] + [d for d, _, _ in typed], default=today)
     circular = {id(out) for _, _, out, _ in circular_pairs(known)}
     found = labels([sms for sms, _ in known], employer, not_salary)
     in_window = [(sms, p, label) for (sms, p), label in zip(known, found)
@@ -57,6 +58,7 @@ def spending_items(sms_list, today, employer=None, not_salary=()):
     items = [(p["date"].date(), p["amount"], category(sms)) for sms, p, label in in_window
              if label == "spending" and id(sms) not in circular
              and not FINEXA.search(sms["sender"] + " " + sms["body"])]
+    items += [(d, amount, cat) for d, amount, cat in typed if (end - d).days < WINDOW_DAYS]
     gig = sum(p["amount"] for sms, p, label in in_window if label == "gig_income" or sms.get("verified_gig"))
     return end, items, gig
 
@@ -67,8 +69,8 @@ def balance_pct(sms_list, today, employer=None, not_salary=()):
     return None if f is None or "no_balance" in notes else f["pre_payday_balance_pct"]
 
 
-def inputs(sms_list, calc, withdrawals=0, today=TODAY, employer=None, not_salary=()):
-    end, items, gig = spending_items(sms_list, today, employer, not_salary)
+def inputs(sms_list, calc, withdrawals=0, today=TODAY, employer=None, not_salary=(), cash=()):
+    end, items, gig = spending_items(sms_list, today, employer, not_salary, cash)
     by_cat = {}
     for _, amount, cat in items:
         by_cat[cat] = by_cat.get(cat, 0) + amount
@@ -167,8 +169,8 @@ def tip(x):
     return {"text": f"{best[1]}.", "gain": best[0] - now}
 
 
-def health(sms_list, calc, withdrawals=0, today=TODAY, employer=None, not_salary=()):
-    x = inputs(sms_list, calc, withdrawals, today, employer, not_salary)
+def health(sms_list, calc, withdrawals=0, today=TODAY, employer=None, not_salary=(), cash=()):
+    x = inputs(sms_list, calc, withdrawals, today, employer, not_salary, cash)
     fs = factors(x)
     score = sum(f["points"] for f in fs)
     band = next(name for low, name in BANDS if score >= low) if x["salary"] else "Needs attention"

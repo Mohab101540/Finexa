@@ -15,7 +15,8 @@ import { post, type Point, type Schedule, type WorkSettings } from '@/work-track
 
 type Kind = 'id_front' | 'id_back' | 'selfie' | 'income_proof' | 'remote_proof';
 export type Progress = {
-  status: 'incomplete' | 'needs_review' | 'verified';
+  status: 'incomplete' | 'needs_review' | 'verified' | 'rejected';
+  review_note: string | null; // why a reviewer rejected it
   steps: Record<string, boolean>;
   missing: string[];
   remote: boolean;
@@ -38,6 +39,7 @@ export const STATUS_TEXT = {
   incomplete: { label: 'Sign-up not finished', color: C.amber },
   needs_review: { label: 'Waiting for review', color: '#A5B4FC' },
   verified: { label: 'Verified', color: C.green },
+  rejected: { label: 'Sent back by the reviewer', color: C.red },
 };
 
 export function OnboardingScreen() {

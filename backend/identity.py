@@ -67,6 +67,8 @@ class AlreadyUsed(ValueError):
 def connect():
     con = users.connect()
     con.executescript(SCHEMA)
+    if "review_note" not in [r[1] for r in con.execute("PRAGMA table_info(identity)")]:
+        con.execute("ALTER TABLE identity ADD COLUMN review_note TEXT")
     return con
 
 
@@ -256,12 +258,13 @@ def progress(user_id):
             "gender": row["gender"]},
         "face": face and {"status": face, "score": row["face_score"], "reason": FACE_REASON[face]},
         "notes": notes,
+        "review_note": row and row["review_note"],
     }
 
 
 def refresh(user_id):
     p = progress(user_id)
-    status = "incomplete" if p["missing"] else ("verified" if p["status"] == "verified" else "needs_review")
+    status = "incomplete" if p["missing"] else (p["status"] if p["status"] in ("verified", "rejected") else "needs_review")
     if status != p["status"]:
         with closing(connect()) as con, con:
             con.execute("INSERT INTO identity (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING", (user_id,))
@@ -270,18 +273,27 @@ def refresh(user_id):
     return p
 
 
-def verify(user_id):
+def verify(user_id, approve=True, note=None):
     p = refresh(user_id)
     if p["missing"]:
         raise ValueError("Not every sign-up step is done yet.")
     with closing(connect()) as con, con:
-        con.execute("UPDATE identity SET status = 'verified', updated = ? WHERE user_id = ?", (stamp(), user_id))
+        con.execute("UPDATE identity SET status = ?, review_note = ?, updated = ? WHERE user_id = ?",
+                    ("verified" if approve else "rejected", None if approve else note, stamp(), user_id))
     return progress(user_id)
+
+
+def waiting_for_review():
+    with closing(connect()) as con:
+        rows = con.execute("SELECT u.id, u.name, u.phone FROM identity i JOIN users u ON u.id = i.user_id "
+                           "WHERE i.status = 'needs_review' ORDER BY i.updated").fetchall()
+    return [{"user_id": r["id"], "name": r["name"], "phone": r["phone"], **progress(r["id"])} for r in rows]
 
 
 def documents_changed(user_id):
     with closing(connect()) as con, con:
-        con.execute("UPDATE identity SET status = 'needs_review' WHERE user_id = ? AND status = 'verified'", (user_id,))
+        con.execute("UPDATE identity SET status = 'needs_review', review_note = NULL "
+                    "WHERE user_id = ? AND status IN ('verified', 'rejected')", (user_id,))
 
 
 if __name__ == "__main__":
