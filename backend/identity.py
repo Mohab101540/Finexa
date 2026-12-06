@@ -8,6 +8,7 @@ from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 
+import ocr
 import users
 from config import TODAY
 
@@ -60,6 +61,11 @@ CREATE TABLE IF NOT EXISTS documents (
 """
 
 
+LATER_COLUMNS = (("review_note", "TEXT"), ("ocr_id", "TEXT"), ("ocr_id_hash", "TEXT"), ("ocr_id_last4", "TEXT"),
+                 ("ocr_salary_status", "TEXT"), ("ocr_salary", "REAL"))
+SALARY_TOLERANCE = 0.05
+
+
 class AlreadyUsed(ValueError):
     pass
 
@@ -67,8 +73,10 @@ class AlreadyUsed(ValueError):
 def connect():
     con = users.connect()
     con.executescript(SCHEMA)
-    if "review_note" not in [r[1] for r in con.execute("PRAGMA table_info(identity)")]:
-        con.execute("ALTER TABLE identity ADD COLUMN review_note TEXT")
+    have = [r[1] for r in con.execute("PRAGMA table_info(identity)")]
+    for column, kind in LATER_COLUMNS:
+        if column not in have:
+            con.execute(f"ALTER TABLE identity ADD COLUMN {column} {kind}")
     return con
 
 
@@ -146,7 +154,41 @@ def save_document(user_id, kind, image_b64):
     documents_changed(user_id)
     if kind in ("id_front", "selfie"):
         run_face_check(user_id)
+    if kind in ("id_front", "income_proof"):
+        run_ocr(user_id, kind, data)
     return refresh(user_id)
+
+
+def run_ocr(user_id, kind, data):
+    lines = ocr.read_text(data)
+    if kind == "id_front":
+        number = ocr.find_id_number(lines) if lines else None
+        status = "not_checked" if lines is None else "found" if number else "not_found"
+        values = (status, number and hashlib.sha256(number.encode()).hexdigest(), number and number[-4:])
+        sql = "UPDATE identity SET ocr_id = ?, ocr_id_hash = ?, ocr_id_last4 = ? WHERE user_id = ?"
+    else:
+        salary = ocr.find_salary(lines) if lines else None
+        values = ("not_checked" if lines is None else "found" if salary else "not_found", salary)
+        sql = "UPDATE identity SET ocr_salary_status = ?, ocr_salary = ? WHERE user_id = ?"
+    with closing(connect()) as con, con:
+        con.execute(sql, (*values, user_id))
+
+
+def ocr_notes(row, hr_salary):
+    notes = []
+    if row["ocr_id"] == "found" and row["id_hash"]:
+        notes.append("The number read from the ID photo matches the typed number." if row["ocr_id_hash"] == row["id_hash"]
+                     else f"The number read from the ID photo (ending {row['ocr_id_last4']}) is not the typed number "
+                          f"(ending {row['id_last4']}): check the photo.")
+    elif row["ocr_id"] == "not_found":
+        notes.append("The ID number could not be read from the photo: check it by eye.")
+    if row["ocr_salary_status"] == "found" and hr_salary:
+        same = abs(row["ocr_salary"] - hr_salary) <= SALARY_TOLERANCE * hr_salary
+        notes.append(f"The income proof says EGP {row['ocr_salary']:,.0f}"
+                     + (", the same as the typed salary." if same else f", but EGP {hr_salary:,.0f} was typed: check it."))
+    elif row["ocr_salary_status"] == "not_found":
+        notes.append("No salary amount could be read from the income proof: check it by eye.")
+    return notes
 
 
 def document_path(user_id, kind):
@@ -236,6 +278,7 @@ def progress(user_id):
     with closing(connect()) as con:
         row = con.execute("SELECT * FROM identity WHERE user_id = ?", (user_id,)).fetchone()
         docs = {r["kind"] for r in con.execute("SELECT kind FROM documents WHERE user_id = ?", (user_id,))}
+        account = con.execute("SELECT hr_salary FROM users WHERE id = ?", (user_id,)).fetchone()
     work = users.workplace(user_id)
     remote = bool(work and work["remote"])
     done = {"national_id": bool(row and row["id_hash"]), "work": bool(work), **{k: k in docs for k in KINDS}}
@@ -246,6 +289,8 @@ def progress(user_id):
     if face:
         notes.append(FACE_REASON[face] + (f" (score {row['face_score']:.2f}, match from {MATCH_SCORE})"
                                           if row["face_score"] is not None else ""))
+    if row:
+        notes += ocr_notes(row, account and account["hr_salary"])
     if remote:
         notes.append("Remote worker: the work-location check is off; the proof of remote work is reviewed instead.")
     return {

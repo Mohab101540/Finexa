@@ -98,6 +98,25 @@ export function OnboardingScreen() {
 
 type StepProps = { progress: Progress; onChange: (p: Progress) => void };
 
+export async function takePhoto(fromGallery: boolean, front = false, onShrinking?: () => void) {
+  const options: ImagePicker.ImagePickerOptions = { mediaTypes: ['images'], quality: 1 };
+  let res: ImagePicker.ImagePickerResult;
+  if (fromGallery) res = await ImagePicker.launchImageLibraryAsync(options);
+  else {
+    if (!(await ImagePicker.requestCameraPermissionsAsync()).granted) throw new Error('Camera permission was not given.');
+    res = await ImagePicker.launchCameraAsync({ ...options, cameraType: front ? ImagePicker.CameraType.front : ImagePicker.CameraType.back });
+  }
+  const asset = res.canceled ? null : res.assets[0];
+  if (!asset) return null;
+  onShrinking?.();
+  const wide = asset.width >= asset.height;
+  const ref = await ImageManipulator.manipulate(asset.uri)
+    .resize(wide ? { width: Math.min(asset.width, 1600) } : { height: Math.min(asset.height, 1600) })
+    .renderAsync();
+  const small = await ref.saveAsync({ base64: true, compress: 0.7, format: SaveFormat.JPEG });
+  return { uri: asset.uri, base64: small.base64! };
+}
+
 function PhotoSlot({ kind, label, hint, done, onChange }: { kind: Kind; label: string; hint: string; done: boolean; onChange: (p: Progress) => void }) {
   const [uri, setUri] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -107,23 +126,10 @@ function PhotoSlot({ kind, label, hint, done, onChange }: { kind: Kind; label: s
   async function take(fromGallery: boolean) {
     setError(null);
     try {
-      const options: ImagePicker.ImagePickerOptions = { mediaTypes: ['images'], quality: 1 };
-      let res: ImagePicker.ImagePickerResult;
-      if (fromGallery) res = await ImagePicker.launchImageLibraryAsync(options);
-      else {
-        if (!(await ImagePicker.requestCameraPermissionsAsync()).granted) throw new Error('Camera permission was not given.');
-        res = await ImagePicker.launchCameraAsync({ ...options, cameraType: selfie ? ImagePicker.CameraType.front : ImagePicker.CameraType.back });
-      }
-      const asset = res.canceled ? null : res.assets[0];
-      if (!asset) return;
-      setUri(asset.uri);
-      setBusy(true);
-      const wide = asset.width >= asset.height;
-      const ref = await ImageManipulator.manipulate(asset.uri)
-        .resize(wide ? { width: Math.min(asset.width, 1600) } : { height: Math.min(asset.height, 1600) })
-        .renderAsync();
-      const small = await ref.saveAsync({ base64: true, compress: 0.7, format: SaveFormat.JPEG });
-      onChange(await get<Progress>('/onboarding/document', post({ kind, image: small.base64 }), UPLOAD_MS));
+      const photo = await takePhoto(fromGallery, selfie, () => setBusy(true));
+      if (!photo) return;
+      setUri(photo.uri);
+      onChange(await get<Progress>('/onboarding/document', post({ kind, image: photo.base64 }), UPLOAD_MS));
     } catch (e) {
       setUri(null);
       setError(errorText(e));

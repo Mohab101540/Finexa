@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, StringConstraints
 import db
 import demo_users
 import identity
+import ocr
 import partner
 import payments
 import risk_engine
@@ -667,6 +668,22 @@ def add_cash(req: CashEntry, user: Annotated[dict, Depends(current_user)]):
         raise HTTPException(422, "a cash entry can't be in the future")
     users.add_cash(user["id"], str(day), round(req.amount, 2), req.category, req.note)
     return users.cash(user["id"])
+
+
+class ReceiptPhoto(BaseModel):
+    image: str = Field(max_length=7_000_000)
+
+
+@app.post("/cash/receipt")
+def read_receipt(req: ReceiptPhoto, user: Annotated[dict, Depends(current_user)]):
+    try:
+        data, _ = identity.decode_image(req.image)
+    except ValueError as e:
+        raise HTTPException(422, str(e))
+    lines = ocr.read_text(data)
+    if lines is None:
+        raise HTTPException(503, "receipt reading is not installed on the server: type the amount instead")
+    return ocr.read_receipt(lines)
 
 
 @app.delete("/cash/{entry_id}")

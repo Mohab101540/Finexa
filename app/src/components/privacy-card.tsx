@@ -1,14 +1,16 @@
 import { useEffect, useState } from 'react';
-import { Pressable, StyleSheet, Switch, TextInput, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, Switch, TextInput, View } from 'react-native';
 
 import { errorText } from '@/auth';
 import { Card, Txt } from '@/components/finexa-ui';
+import { takePhoto } from '@/components/onboarding';
 import { C, F } from '@/constants/theme';
 import { get, money, shortDate } from '@/demo-data';
 import { stopTracking } from '@/work-tracking';
 
 type Consents = Record<'sms' | 'location', { label: string; given: boolean; at: string | null }>;
 type CashItem = { id: number; date: string; amount: number; category: string; note: string | null };
+type Receipt = { amount: number | null; date: string | null; shop: string | null; found: string[] };
 
 const CATEGORIES = ['groceries', 'eating_out', 'transport', 'bills', 'shopping', 'other'] as const;
 const LABEL: Record<string, string> = {
@@ -35,6 +37,8 @@ export function PrivacyCard() {
   const [cash, setCash] = useState<CashItem[]>([]);
   const [amount, setAmount] = useState('');
   const [category, setCategory] = useState<(typeof CATEGORIES)[number]>('groceries');
+  const [receipt, setReceipt] = useState<{ date: string | null; shop: string | null } | null>(null); // FR-14 suggestion
+  const [reading, setReading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -59,8 +63,24 @@ export function PrivacyCard() {
 
   const addCash = () =>
     run(async () => {
-      setCash(await get<CashItem[]>('/cash', post({ amount: Number(amount), category })));
+      const date = receipt?.date ? `${receipt.date}T12:00:00` : null;
+      setCash(await get<CashItem[]>('/cash', post({ amount: Number(amount), category, date, note: receipt?.shop ?? null })));
       setAmount('');
+      setReceipt(null);
+    });
+
+  const readReceipt = () =>
+    run(async () => {
+      try {
+        const photo = await takePhoto(false, false, () => setReading(true));
+        if (!photo) return;
+        const r = await get<Receipt>('/cash/receipt', post({ image: photo.base64 }), 60000);
+        if (r.amount) setAmount(String(r.amount));
+        setReceipt({ date: r.date, shop: r.shop });
+        if (!r.found.length) throw new Error('Nothing could be read from that photo. Type the amount instead.');
+      } finally {
+        setReading(false);
+      }
     });
 
   const remove = (id: number) => run(async () => setCash(await get<CashItem[]>(`/cash/${id}`, { method: 'DELETE' })));
@@ -111,10 +131,19 @@ export function PrivacyCard() {
           <Txt style={s.buttonText}>Add</Txt>
         </Pressable>
       </View>
+      {receipt && (
+        <Txt style={s.muted}>
+          From the receipt{receipt.shop ? `: ${receipt.shop}` : ''}
+          {receipt.date ? `, ${shortDate(receipt.date)}` : ', date not read (today is used)'}. Check the amount, then press Add.
+        </Txt>
+      )}
+      <Pressable accessibilityRole="button" disabled={reading} onPress={readReceipt} style={s.button}>
+        {reading ? <ActivityIndicator color={C.text} /> : <Txt style={[s.buttonText, { textAlign: 'center' }]}>Read a receipt photo</Txt>}
+      </Pressable>
       {cash.slice(0, 5).map((c) => (
         <View key={c.id} style={s.row}>
           <Txt style={[s.muted, { flex: 1 }]}>
-            {shortDate(c.date)} · {LABEL[c.category]} · EGP {money(c.amount, 0)}
+            {shortDate(c.date)} · {LABEL[c.category]}{c.note ? ` · ${c.note}` : ''} · EGP {money(c.amount, 0)}
           </Txt>
           <Pressable accessibilityRole="button" accessibilityLabel="Delete this cash entry" onPress={() => remove(c.id)}>
             <Txt style={[s.muted, { color: C.red }]}>Delete</Txt>
